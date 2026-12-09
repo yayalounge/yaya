@@ -80,6 +80,47 @@ function ldDone(skip) {
   setTimeout(function () { L.el.classList.add('out'); setTimeout(function () { L.el.remove(); }, 300); }, skip ? 0 : 160);
 }
 var KEY = 'yaya-lien', app = document.getElementById('app');
+// v42 · Mode rapide (essai), appareil par appareil : l'écran de l'appli vient de ce site (app/, gardé sur l'appareil par sw.js)
+// et Google ne sert plus que les données. « google » (défaut) = la page Google comme avant. Le lien collé reste le même :
+// l'appli y lit l'adresse et la clé (jamais écrites dans ce site public).
+var MK = 'yaya-mode', ROOT = './', APPU = 'app/#s', KO = MK + '-ko';
+function mode() { try { return localStorage.getItem(MK) === 'direct' ? 'direct' : 'google'; } catch (e) { return 'google'; } }
+function setMode(v) { try { if (v === 'direct') localStorage.setItem(MK, 'direct'); else localStorage.removeItem(MK); localStorage.removeItem(KO); } catch (e) {} }
+function anyDirect() { try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (/^yaya-mode(-gerant)?$/.test(k) && localStorage.getItem(k) === 'direct') return true; } } catch (e) {} return false; }
+var REG = null;
+function swOn() {
+  if (!('serviceWorker' in navigator)) return;
+  try { navigator.serviceWorker.register(ROOT + 'sw.js', { scope: ROOT, updateViaCache: 'none' }).then(function (r) { REG = r; }, function () {}); } catch (e) {}
+}
+// Ancien mode partout sur l'appareil : rien ne reste derrière (service worker désinscrit, écran gardé effacé).
+function swOff() {
+  if (anyDirect() || !('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.getRegistrations().then(function (rs) { rs.forEach(function (r) { r.unregister(); }); }, function () {});
+    if (window.caches) caches.keys().then(function (ks) { ks.forEach(function (k) { if (/^yaya-/.test(k)) caches.delete(k); }); }, function () {});
+  } catch (e) {}
+}
+// Coupe-circuit à distance : mode.json (réseau seul, 2 s max, sans bloquer) ; {"direct":"off"} = ancien mode.
+// À l'ouverture : pris à l'ouverture suivante. Au retour au premier plan (app restée ouverte) : ancien mode tout de suite.
+// « ?t= » : jamais la copie gardée par le CDN de GitHub (10 min), au plus une lecture par minute.
+var offAt = 0;
+function remoteOff(now) {
+  if (mode() !== 'direct' || !window.fetch) return;
+  var t0 = new Date().getTime(); if (now) { if (t0 - offAt < 60000) return; offAt = t0; }
+  var done = false, t = setTimeout(function () { done = true; }, 2000);
+  try { fetch(ROOT + 'mode.json?t=' + t0, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) { clearTimeout(t); if (!done && j && j.direct === 'off' && mode() === 'direct') { if (!now) setMode('google'); else toOld(false); } }, function () {}); } catch (e) {}
+}
+// Retour à l'ancien mode sans attendre (serveur Google revenu à une version d'avant le mode rapide, ou coupe-circuit) :
+// Coupe-circuit (force = false) : attend que la file du mode rapide soit partie (essai suivant au prochain retour au premier plan).
+// Serveur d'avant le mode rapide (force) : la file ne peut plus partir, l'équipe est prévenue pour refaire ces actions.
+function toOld(force) {
+  var l = get(), n = 0, k = /[?&]k=([\w-]+)/.exec(l || '');
+  try { var q = k ? JSON.parse(localStorage.getItem('yaya-file-' + k[1].slice(0, 6)) || '[]') : []; n = q && q.length || 0; } catch (e) {}
+  if (n && !force) { offAt = 0; return; }
+  setMode('google');
+  if (l && valid(l)) open_(l);
+  if (n) setTimeout(function () { alert('Retour à l’ancien mode : ' + n + (n > 1 ? ' actions n’étaient pas parties' : ' action n’était pas partie') + ' (commande, envoi ou encaissement). Vérifie les tables et refais-les.'); }, 300);
+}
 function get() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
 function set(v) { try { localStorage.setItem(KEY, v); return true; } catch (e) { return false; } }
 // Lien valide : celui de l'appli YÄYA (Google Apps Script), avec sa clé.
@@ -101,7 +142,12 @@ function open_(v) {
   document.body.classList.add('on');
   app.innerHTML = '';
   var f = document.createElement('iframe');
-  f.src = v;
+  // Repli automatique : 3 ouvertures de suite en mode rapide sans que l'appli réponde → ancien mode sur cet appareil.
+  var n = 0; try { n = +localStorage.getItem(KO) || 0; } catch (e) {}
+  if (mode() === 'direct' && n >= 3) setMode('google');
+  var direct = mode() === 'direct';
+  if (direct) { try { localStorage.setItem(KO, String(n + 1)); } catch (e) {} swOn(); } else swOff();
+  f.src = direct ? APPU : v;
   f.title = 'YÄYA';
   f.setAttribute('allow', 'geolocation; clipboard-write');
   f.setAttribute('referrerpolicy', 'no-referrer');
@@ -111,6 +157,9 @@ function open_(v) {
 if (/[?&]changer\b/.test(location.search)) { try { localStorage.removeItem(KEY); } catch (e) {} history.replaceState(null, '', location.pathname); }
 var lien = get();
 if (lien && valid(lien)) open_(lien); else setup();
+remoteOff();
+// Nouvelle version du site cherchée au retour au premier plan (prise à l'ouverture suivante de l'écran).
+document.addEventListener('visibilitychange', function () { if (document.hidden) return; if (REG) { try { REG.update(); } catch (e) {} } remoteOff(true); });
 function net() { document.getElementById('off').style.display = navigator.onLine ? 'none' : 'block'; }
 // Position pour la prise de service : l'appli (dans la page Google) la demande ici, à l'app YÄYA,
 // qui a sa propre autorisation de localisation. Seules les pages Google peuvent la demander.
@@ -136,7 +185,11 @@ function fit(f, h) {
 window.addEventListener('resize', function () { var fs = document.querySelectorAll('iframe'); for (var i = 0; i < fs.length; i++) fs[i].style.height = ''; });
 window.addEventListener('message', function (e) {
   var m = e.data || {};
-  if (!e.source || !/^https:\/\/[\w.-]+\.(googleusercontent|google)\.com$/.test(e.origin)) return;
+  var same = e.origin === location.origin; // v42 : l'appli en mode rapide est sur ce site
+  if (!e.source || e.source === window || !(same || /^https:\/\/[\w.-]+\.(googleusercontent|google)\.com$/.test(e.origin))) return;
+  var mf0 = app.querySelector('iframe'), fromApp = !!(mf0 && within(e.source, mf0.contentWindow));
+  if (same && !fromApp && !fromOv(e.source)) return;
+  if (fromApp && (m.yaya === 'vp' || m.yaya === 'hello?')) { try { localStorage.removeItem(KO); } catch (x) {} }
   if (m.yaya === 'vp') {
     var mf = app.querySelector('iframe'), of = ov && ov.querySelector('iframe'), f = of && within(e.source, of.contentWindow) ? of : mf && within(e.source, mf.contentWindow) ? mf : null;
     if (f) fit(f, +m.h);
@@ -147,6 +200,14 @@ window.addEventListener('message', function (e) {
   if (m.yaya === 'hello?') { if (LD && within(e.source, LD.frame.contentWindow)) ldDone(); e.source.postMessage({ yaya: 'hello', id: m.id, shell: 1 }, e.origin); if (fromOv(e.source)) { clearTimeout(ovT); var x = document.getElementById('ovx'); if (x) x.remove(); } return; }
   if (m.yaya === 'open') { var u = String(m.url || ''); if (valid(u) && /[?&]app=analyses\b/.test(u)) openOv(u); return; }
   if (m.yaya === 'close') { if (fromOv(e.source)) closeOv(); return; }
+  // v41 · L'appli a été mise à jour : on la recharge dans son cadre (même lien gardé).
+  if (m.yaya === 'reload') { var rf = app.querySelector('iframe'), rl = get(); if (rf && within(e.source, rf.contentWindow) && rl && valid(rl)) open_(rl); return; }
+  // v42 · Réglages › Mode rapide : choix gardé sur cet appareil, l'écran se rouvre aussitôt dans le mode choisi.
+  if (m.yaya === 'mode') { var ml = get(); if (fromApp && ml && valid(ml) && (m.v === 'direct' || m.v === 'google')) { setMode(m.v); open_(ml); } return; }
+  // v42 · L'appli en mode rapide parle à un serveur Google d'avant le mode rapide (retour arrière) : ancien mode tout de suite.
+  if (m.yaya === 'ancien') { if (fromApp && same && mode() === 'direct') toOld(true); return; }
+  // v42 · L'appli en mode rapide ne trouve pas de lien valable : écran de collage du lien.
+  if (m.yaya === 'changer') { if (fromApp && same) { try { localStorage.removeItem(KEY); } catch (x) {} setup(); } return; }
   if (m.yaya !== 'pos?') return;
   var src = e.source, o = e.origin, id = m.id;
   src.postMessage({ yaya: 'pos', id: id, ack: true }, o);

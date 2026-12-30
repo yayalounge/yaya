@@ -44,6 +44,11 @@ body.on,body.on #app,body.on #ov{background:var(--app)}
 #ld .bar{width:min(260px,64%);height:4px;border-radius:4px;background:rgba(0,0,0,.1);overflow:hidden}
 #ld .bar i{display:block;height:100%;width:0;background:#9C7B3F;transition:width .2s linear}
 @media (prefers-color-scheme: dark){#ld{color:#F2EFE7}#ld span{color:#ABA598}#ld .bar{background:rgba(255,255,255,.12)}#ld .bar i{background:#D9BB7C}}
+#pushq{position:fixed;inset:0;z-index:8;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.55)}
+#pushq>div{width:min(380px,100%);background:#211F1B;color:var(--fg);border-radius:18px;padding:22px;text-align:center}
+#pushq b{font-size:19px}#pushq p{color:var(--muted);font-size:15px;line-height:1.45;margin:10px 0 16px}
+#pushq button{font:inherit;font-weight:700;font-size:16px;width:100%;min-height:48px;border-radius:14px;border:0;background:var(--brass);color:#1B1A17}
+#pushq button.g{background:transparent;color:var(--fg);margin-top:8px}
 @media (prefers-reduced-motion:reduce){#ld,#ld .bar i{transition:none}}
 </style>
 </head>
@@ -94,7 +99,7 @@ function swOn() {
 }
 // Ancien mode partout sur l'appareil : rien ne reste derrière (service worker désinscrit, écran gardé effacé).
 function swOff() {
-  if (anyDirect() || !('serviceWorker' in navigator)) return;
+  if (anyDirect() || anyPush() || !('serviceWorker' in navigator)) return; // v51 : sans lui, plus de notifications
   try {
     navigator.serviceWorker.getRegistrations().then(function (rs) { rs.forEach(function (r) { r.unregister(); }); }, function () {});
     if (window.caches) caches.keys().then(function (ks) { ks.forEach(function (k) { if (/^yaya-/.test(k)) caches.delete(k); }); }, function () {});
@@ -120,6 +125,94 @@ function toOld(force) {
   setMode('google');
   if (l && valid(l)) open_(l);
   if (n) setTimeout(function () { alert('Retour à l’ancien mode : ' + n + (n > 1 ? ' actions n’étaient pas parties' : ' action n’était pas partie') + ' (commande, envoi ou encaissement). Vérifie les tables et refais-les.'); }, 300);
+}
+// v51 · Notifications de l'appli (serveur : Push.gs). Tout ce qui touche à l'appareil est ici, dans la page de l'écran d'accueil : c'est elle
+// (et non la page Google) que le système autorise, dans les deux modes. Aucune adresse ni clé n'est écrite ici.
+//  · 'push?' : état réel ; 'push+' : demande l'accord (seulement après un toucher) ; 'push=' : abonne avec la clé publique du serveur
+//    (ou réabonne en silence si elle a changé) ; 'push-' : coupe. Réponse : { yaya: 'push', id, etat, sub, m }.
+//  · états : on, off, refus, hors (pas ouverte depuis l'icône), vieux (iOS avant 16.4), non (navigateur sans notifications), ko.
+var PK = MK.replace('mode', 'push');
+function anyPush() { try { return localStorage.getItem('yaya-push') === '1' || localStorage.getItem('yaya-push-gerant') === '1'; } catch (e) { return false; } }
+function pushVoulu() { try { return localStorage.getItem(PK) === '1'; } catch (e) { return false; } }
+var UA = navigator.userAgent, IPAD = /iPad/.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1), IOS = IPAD || /iPhone|iPod/.test(UA);
+function appareil() { return IPAD ? 'iPad' : IOS ? 'iPhone' : /Android/.test(UA) ? 'Android' : 'Ordinateur'; }
+function pushSans() { // pourquoi cet appareil ne peut pas recevoir (vide : il peut)
+  if ('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window) return '';
+  if (!IOS) return 'non';
+  var v = /OS (\d+)_(\d+)/.exec(UA) || /Version\/(\d+)\.(\d+)/.exec(UA);
+  if (v && (+v[1] < 16 || (+v[1] === 16 && +v[2] < 4))) return 'vieux';
+  var seule = navigator.standalone === true; try { seule = seule || matchMedia('(display-mode: standalone)').matches; } catch (e) {}
+  return seule ? 'vieux' : 'hors';
+}
+function avant(p, ms) { return new Promise(function (ok, ko) { var t = setTimeout(function () { ko(new Error('délai')); }, ms); p.then(function (v) { clearTimeout(t); ok(v); }, function (e) { clearTimeout(t); ko(e); }); }); }
+function pushReg(creer) {
+  if (!creer) return navigator.serviceWorker.getRegistration(ROOT).then(function (r) { return r || null; });
+  swOn(); return avant(navigator.serviceWorker.ready, 20000);
+}
+function b64u(b) { var a = new Uint8Array(b), s = ''; for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function deB64u(s) { var b = atob(s.replace(/-/g, '+').replace(/_/g, '/')), a = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; }
+function subJ(s) { return s ? { endpoint: s.endpoint, keys: { p256dh: b64u(s.getKey('p256dh')), auth: b64u(s.getKey('auth')) } } : null; }
+function subCle(s) { try { if (s.options && s.options.applicationServerKey) return b64u(s.options.applicationServerKey); } catch (e) {} try { return localStorage.getItem(PK + '-cle') || ''; } catch (e) { return ''; } }
+function pushEtat() {
+  var x = pushSans(); if (x) return Promise.resolve({ etat: x });
+  if (Notification.permission === 'denied') return Promise.resolve({ etat: 'refus' });
+  return pushReg(false).then(function (r) { return r ? r.pushManager.getSubscription() : null; }).then(function (s) {
+    // Voulues mais abonnement disparu : « perdu », réabonné en silence par l'appli ('push=').
+    return pushVoulu() ? (s && Notification.permission === 'granted' ? { etat: 'on', sub: subJ(s), cle: subCle(s) } : { etat: Notification.permission === 'granted' ? 'perdu' : 'off' }) : { etat: 'off' };
+  });
+}
+function pushAccord() {
+  var x = pushSans(); if (x) return Promise.resolve({ etat: x });
+  if (Notification.permission === 'granted') return Promise.resolve({ etat: 'accord' });
+  if (Notification.permission === 'denied') return Promise.resolve({ etat: 'refus' });
+  var demande = function () { return new Promise(function (ok) { var p; try { p = Notification.requestPermission(ok); } catch (e) { ok(); return; } if (p && p.then) p.then(ok, function () { ok(); }); }); };
+  var dit = function () { var p = Notification.permission; return { etat: p === 'granted' ? 'accord' : p === 'denied' ? 'refus' : 'off' }; };
+  var t0 = Date.now();
+  return demande().then(function () {
+    // Le système n'a rien demandé (toucher fait dans la page Google, pas compté ici) : même question, avec un bouton à nous.
+    if (Notification.permission !== 'default' || Date.now() - t0 > 700) return dit();
+    return new Promise(function (ok) {
+      var d = document.createElement('div'); d.id = 'pushq';
+      d.innerHTML = '<div role="dialog" aria-modal="true" aria-labelledby="pushqt"><b id="pushqt">Notifications</b><p>Touche « Autoriser », puis accepte la demande de l’appareil.</p><button id="pushok">Autoriser</button><button id="pushno" class="g">Plus tard</button></div>';
+      document.body.appendChild(d);
+      var fin = function () { d.remove(); ok(dit()); };
+      document.getElementById('pushno').onclick = fin;
+      document.getElementById('pushok').onclick = function () { demande().then(fin); };
+    });
+  });
+}
+function pushAbonne(cle, neuf) {
+  var x = pushSans(); if (x) return Promise.resolve({ etat: x });
+  if (Notification.permission !== 'granted') return Promise.resolve({ etat: Notification.permission === 'denied' ? 'refus' : 'off' });
+  if (!/^[\w-]{87}$/.test(cle || '')) return Promise.resolve({ etat: 'ko' });
+  try { localStorage.setItem(PK, '1'); } catch (e) {} // avant l'installation du service worker : swOff ne doit pas le retirer
+  return pushReg(true).then(function (r) {
+    return r.pushManager.getSubscription().then(function (s) {
+      if (s && !neuf && subCle(s) === cle) return s;
+      // Clé du serveur changée : l'ancien abonnement ne peut plus rien recevoir.
+      return (s ? s.unsubscribe() : Promise.resolve()).then(function () { return avant(r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: deB64u(cle) }), 20000); });
+    });
+  }).then(function (s) { try { localStorage.setItem(PK + '-cle', cle); } catch (e) {} return { etat: 'on', sub: subJ(s), cle: cle }; });
+}
+function pushCoupe() {
+  try { localStorage.removeItem(PK); localStorage.removeItem(PK + '-cle'); } catch (e) {}
+  if (pushSans() || anyPush()) return Promise.resolve({ etat: 'off' }); // l'autre appli YÄYA du même navigateur s'en sert encore
+  return pushReg(false).then(function (r) { return r ? r.pushManager.getSubscription() : null; }).then(function (s) { return s ? s.unsubscribe() : null; }).then(function () { return { etat: 'off' }; });
+}
+// Notification touchée (message du service worker) : l'appli montre les commandes (service) ou Aujourd'hui (gérant).
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', function (e) {
+  var f = app.querySelector('iframe'); if (!e.data || e.data.yaya !== 'notif' || !f) return;
+  try { NOTIF.source.postMessage({ yaya: 'notif' }, NOTIF.origin); } catch (x) {}
+});
+var NOTIF = {}; // cadre de l'appli qui a parlé en dernier (dans l'ancien mode, il est à l'intérieur de la page Google)
+// v51 · Écran allumé pendant la soirée (iPad du service) : demandé ici, la page Google n'y a pas droit. Refusé ou absent : rien, sans erreur.
+var VEI = { on: false, l: null, att: false };
+function veille(on) {
+  VEI.on = on;
+  if (!on) { if (VEI.l) { try { VEI.l.release(); } catch (e) {} VEI.l = null; } return; }
+  if (VEI.l || VEI.att || document.hidden || !navigator.wakeLock) return;
+  VEI.att = true;
+  try { navigator.wakeLock.request('screen').then(function (l) { VEI.att = false; if (!VEI.on) { l.release(); return; } VEI.l = l; l.addEventListener('release', function () { if (VEI.l === l) VEI.l = null; }); }, function () { VEI.att = false; }); } catch (e) { VEI.att = false; }
 }
 function get() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
 function set(v) { try { localStorage.setItem(KEY, v); return true; } catch (e) { return false; } }
@@ -159,7 +252,7 @@ var lien = get();
 if (lien && valid(lien)) open_(lien); else setup();
 remoteOff();
 // Nouvelle version du site cherchée au retour au premier plan (prise à l'ouverture suivante de l'écran).
-document.addEventListener('visibilitychange', function () { if (document.hidden) return; if (REG) { try { REG.update(); } catch (e) {} } remoteOff(true); });
+document.addEventListener('visibilitychange', function () { if (document.hidden) return; if (REG) { try { REG.update(); } catch (e) {} } if (VEI.on) veille(true); remoteOff(true); });
 function net() { document.getElementById('off').style.display = navigator.onLine ? 'none' : 'block'; }
 // Position pour la prise de service : l'appli (dans la page Google) la demande ici, à l'app YÄYA,
 // qui a sa propre autorisation de localisation. Seules les pages Google peuvent la demander.
@@ -189,6 +282,7 @@ window.addEventListener('message', function (e) {
   if (!e.source || e.source === window || !(same || /^https:\/\/[\w.-]+\.(googleusercontent|google)\.com$/.test(e.origin))) return;
   var mf0 = app.querySelector('iframe'), fromApp = !!(mf0 && within(e.source, mf0.contentWindow));
   if (same && !fromApp && !fromOv(e.source)) return;
+  if (fromApp && (m.yaya === 'vp' || m.yaya === 'hello?')) NOTIF = { source: e.source, origin: e.origin };
   if (fromApp && (m.yaya === 'vp' || m.yaya === 'hello?')) { try { localStorage.removeItem(KO); } catch (x) {} }
   if (m.yaya === 'vp') {
     var mf = app.querySelector('iframe'), of = ov && ov.querySelector('iframe'), f = of && within(e.source, of.contentWindow) ? of : mf && within(e.source, mf.contentWindow) ? mf : null;
@@ -208,6 +302,14 @@ window.addEventListener('message', function (e) {
   if (m.yaya === 'ancien') { if (fromApp && same && mode() === 'direct') toOld(true); return; }
   // v42 · L'appli en mode rapide ne trouve pas de lien valable : écran de collage du lien.
   if (m.yaya === 'changer') { if (fromApp && same) { try { localStorage.removeItem(KEY); } catch (x) {} setup(); } return; }
+  if (m.yaya === 'veille') { if (fromApp) veille(!!m.on); return; }
+  if (/^push[?+=-]$/.test(m.yaya || '')) {
+    if (!fromApp) return;
+    var rep = function (r) { r.yaya = 'push'; r.id = m.id; r.m = appareil(); try { e.source.postMessage(r, e.origin); } catch (x) {} }, op = m.yaya.slice(4), pr;
+    try { pr = op === '?' ? pushEtat() : op === '+' ? pushAccord() : op === '=' ? pushAbonne(String(m.cle || ''), m.neuf === true) : pushCoupe(); } catch (x) { pr = Promise.reject(x); }
+    pr.then(rep, function (x) { rep({ etat: 'ko', err: String((x && x.name) || x).slice(0, 60) }); });
+    return;
+  }
   if (m.yaya !== 'pos?') return;
   var src = e.source, o = e.origin, id = m.id;
   src.postMessage({ yaya: 'pos', id: id, ack: true }, o);
